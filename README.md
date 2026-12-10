@@ -21,6 +21,7 @@ Uso no meu trabalho, no back-office de Manutenção. O download das notas era fe
 |---|---|
 | 1. Script | Menu no terminal com seis opções (`python main.py`) |
 | 2. Aplicativo | Dois passos (planilha e pasta) e um botão que faz tudo; perguntas do terminal viraram janelas de confirmação; instalador e atualização automática |
+| 3. CV04N e conferência | O que o portal não traz é buscado na CV04N; o PDF capturado é conferido pelo número da nota; linhas já baixadas são puladas |
 
 O `main.py` continua funcionando sozinho pelo menu do terminal; o aplicativo (`app_notas.py`) usa ele como motor.
 
