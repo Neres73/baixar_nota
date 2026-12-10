@@ -64,9 +64,12 @@ No terminal, as mesmas etapas aparecem num menu com seis opções:
 - Encontra sozinho as colunas de **nota** e de **ocorrência** pelo nome do cabeçalho (em qualquer posição nas primeiras linhas) e mostra o que achou para você confirmar. Se não achar, você informa as letras das colunas
 - Dá um nome único para cada linha: a 2ª nota com o mesmo número vira `12345 (2).pdf`, a 3ª vira `12345 (3).pdf`, e assim por diante
 - Ignora linhas sem número (títulos, legendas) e mostra quais foram puladas
+- Se a planilha tiver uma coluna "Download", pula as linhas já marcadas com OK
 
 **1. SAP (notas de serviço)**
 - Conecta no SAP já aberto via **SAP GUI Scripting** e consulta cada ocorrência na transação
+- Acha a transação do NIX sozinho: tenta os códigos conhecidos e, se nenhum abrir, entra pelo menu/favoritos do Easy Access; com mais de um SAP aberto, usa a janela em que a transação abre
+- Confere se o PDF capturado é mesmo da nota esperada (lê o número da nota dentro do PDF); se for de outra nota, não salva
 - Captura o PDF que o SAP gera numa pasta temporária, **em segundo plano**, sem depender de clique na tela. Na primeira nota, descobre sozinho qual pasta o SAP usa e passa a vigiar só ela
 - Ocorrência não encontrada no SAP é marcada como **material** e vai para a etapa 2
 - Mostra o progresso a cada 10 notas, com média por nota e horário estimado de término
@@ -78,13 +81,18 @@ No terminal, as mesmas etapas aparecem num menu com seis opções:
 - Baixa o PDF pelo visualizador, mesmo quando ele abre dentro de um iframe
 - Se o navegador cair, reabre e tenta a mesma nota de novo
 
+**2b. CV04N (o que o portal não trouxe)**
+- O que não saiu no portal é procurado na **CV04N** do SAP, pela ocorrência, e o PDF é salvo com o mesmo nome
+- Se o Adobe ainda estiver com a nota anterior aberta, não salva (sairia a nota errada) e avisa para fechar o Adobe
+- Sem `NIX_URL` configurada, pula o portal e vai direto para a CV04N
+
 **3. Verificação**
 - Confere linha a linha se o PDF existe na pasta e se é um PDF válido (assinatura `%PDF-` no início do arquivo)
 - Lista os PDFs da pasta que não têm linha na planilha
 - Gera `_verificacao_nfse.xlsx` com a situação de cada linha
 
 **5. Reprocessamento**
-- Roda a verificação, apaga os PDFs corrompidos e baixa de novo só o que está faltando (SAP → portal), depois confere outra vez
+- Roda a verificação, apaga os PDFs corrompidos e baixa de novo só o que está faltando (SAP → portal → CV04N), depois confere outra vez
 
 ---
 

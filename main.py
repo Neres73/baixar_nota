@@ -6,6 +6,7 @@ terminal:
 
     1 - Baixar no SAP as notas de serviço (transação NIXNFSE)
     2 - Baixar no portal web as que não saíram pelo SAP
+        (e, se nem lá, na CV04N do SAP: documento -> arquivo PDF -> Adobe)
     3 - Verificar planilha × pasta
     4 - Fluxo completo (1 → 2 → 3)
     5 - Rebaixar só o que está faltando (3 → 1 → 2 → 3)
@@ -149,6 +150,12 @@ def _carregar_libs_sap():
     import win32com.client          # noqa: F401  (vincula o nome global win32com)
     import pyautogui as _pyautogui
     import pyperclip as _pyperclip
+    try:
+        import win32ui  # noqa: F401   (só o print de janela do pywinauto usa; antivírus às vezes apaga)
+    except ImportError:
+        import sys as _sys
+        import types
+        _sys.modules["win32ui"] = types.ModuleType("win32ui")
     from pywinauto import Desktop as _Desktop
     pyautogui, pyperclip, Desktop = _pyautogui, _pyperclip, _Desktop
     pyautogui.PAUSE = 0.02
@@ -198,6 +205,64 @@ def extrair_ocorrencia(valor):
     if m:
         return m.group(1)
     return valor
+
+
+_PYPDF = {"lib": False}
+
+
+def _pypdf():
+    """pypdf (para ler o número da nota no PDF). Vem junto do programa em pypdf.zip, sem instalar nada."""
+    if _PYPDF["lib"] is False:
+        _PYPDF["lib"] = None
+        try:
+            import pypdf
+            _PYPDF["lib"] = pypdf
+        except ImportError:
+            import sys
+            pacote = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pypdf.zip")
+            if os.path.isfile(pacote):
+                sys.path.insert(0, pacote)
+                try:
+                    import pypdf
+                    _PYPDF["lib"] = pypdf
+                except Exception:
+                    pass
+    return _PYPDF["lib"]
+
+
+def numeros_de_nota_no_pdf(caminho):
+    """Números de nota que o próprio PDF mostra: o da chave de acesso (44 dígitos) e o "N. 000015694" /
+    "Nº 000.008.076" da DANFE. Conjunto vazio = PDF sem texto (imagem) ou sem esses campos."""
+    lib = _pypdf()
+    if lib is None:
+        return set()
+    try:
+        leitor = lib.PdfReader(caminho)
+        texto = "\n".join((pg.extract_text() or "") for pg in leitor.pages[:2])
+    except Exception:
+        return set()
+    achados = set()
+    for chave in re.findall(r"(?<!\d)(?:\d{4}\s?){10}\d{4}(?!\d)", texto):
+        d = re.sub(r"\D", "", chave)
+        if len(d) == 44 and d[20:22] in ("55", "65"):            # modelo NF-e / NFC-e
+            achados.add(int(d[25:34]))
+    for numero in re.findall(r"N[º°o]?\.?\s*:?\s*(0{2,}[\d.]{4,})", texto):
+        d = re.sub(r"\D", "", numero)
+        if d:
+            achados.add(int(d))
+    return achados
+
+
+def conferir_nota_do_pdf(caminho, nota):
+    """(True, "") se o PDF é da nota esperada ou se não dá para saber; (False, motivo) se ele mostra
+    outro número de nota (a captura pegou o arquivo de outra nota)."""
+    esperado = re.sub(r"\D", "", str(nota).split("-")[0].split("/")[0])
+    if not esperado:
+        return True, ""
+    achados = numeros_de_nota_no_pdf(caminho)
+    if not achados or int(esperado) in achados:
+        return True, ""
+    return False, f"o PDF capturado é de outra nota (NF {', '.join(str(n) for n in sorted(achados))})"
 
 
 def pdf_valido(caminho):
@@ -374,6 +439,19 @@ def obter_colunas(ws, caminho):
     return col_nota, col_ocor, inicio
 
 
+NOMES_COL_DOWNLOAD = ["download", "status download", "baixada", "baixado"]
+
+
+def _coluna_download(ws, linha_cabecalho):
+    """Coluna "DOWNLOAD" (OK / PENDENTE) da planilha, se existir: as linhas OK não são baixadas de novo."""
+    if linha_cabecalho < 1:
+        return None
+    for cell in ws[linha_cabecalho]:
+        if _normalizar_texto(cell.value) in NOMES_COL_DOWNLOAD:
+            return get_column_letter(cell.column)
+    return None
+
+
 def ler_planilha(caminho):
     """
     Lê a planilha de entrada e devolve uma lista de registros, cada um com
@@ -389,8 +467,9 @@ def ler_planilha(caminho):
     wb = openpyxl.load_workbook(caminho, data_only=True)
     ws = wb[ABA] if ABA else wb.active
     col_nota, col_ocor, linha_inicio = obter_colunas(ws, caminho)
+    col_download = _coluna_download(ws, linha_inicio - 1)
 
-    registros, ignoradas = [], []
+    registros, ignoradas, ja_ok = [], [], []
     contagem_nota = defaultdict(int)
 
     for i in range(linha_inicio, ws.max_row + 1):
@@ -406,8 +485,11 @@ def ler_planilha(caminho):
             ignoradas.append((i, ocorrencia_bruta, num_nota))
             continue
 
-        contagem_nota[num_nota] += 1
+        contagem_nota[num_nota] += 1           # conta também as que ficam de fora: os nomes não mudam
         vez = contagem_nota[num_nota]
+        if col_download and _normalizar_texto(ws[f"{col_download}{i}"].value) == "ok":
+            ja_ok.append(i)
+            continue
 
         registros.append({
             "linha": i,
@@ -421,6 +503,8 @@ def ler_planilha(caminho):
     duplicadas = sum(1 for r in registros if r["duplicada"])
     print(f"{len(registros)} linha(s) lidas de {os.path.basename(caminho)} "
           f"({duplicadas} com número de nota repetido).")
+    if ja_ok:
+        print(f"{len(ja_ok)} linha(s) com DOWNLOAD = OK na planilha: ficam de fora (já foram baixadas).")
 
     if ignoradas:
         print(f"{len(ignoradas)} linha(s) ignorada(s) (sem ocorrência/nota numérica):")
@@ -433,11 +517,64 @@ def ler_planilha(caminho):
 # =====================================================================
 #                ETAPA 1 — SAP (NIXNFSE) — antigo main.py
 # =====================================================================
+SESSAO_ESCOLHIDA = None   # a janela do SAP em que o NIXNFSE abriu (vale também para a CV04N)
+
+
+def _todas_as_sessoes():
+    """Todas as janelas do SAP abertas, de todas as conexões (ambientes) do SAP Logon."""
+    app = win32com.client.GetObject("SAPGUI").GetScriptingEngine
+    for c in range(app.Children.Count):
+        conexao = app.Children(c)
+        for s in range(conexao.Children.Count):
+            yield conexao.Children(s)
+
+
+def _nome_da_sessao(session):
+    try:
+        info = session.Info
+        return f"{info.SystemName}/{info.Client} ({info.User})"
+    except Exception:
+        return "?"
+
+
 def conectar_sap():
+    global SESSAO_ESCOLHIDA
+    if SESSAO_ESCOLHIDA is not None:
+        try:
+            SESSAO_ESCOLHIDA.findById("wnd[0]")
+            return SESSAO_ESCOLHIDA
+        except Exception:
+            SESSAO_ESCOLHIDA = None
     sap_gui = win32com.client.GetObject("SAPGUI")
     app = sap_gui.GetScriptingEngine
     connection = app.Children(0)
     return connection.Children(0)
+
+
+def escolher_sessao_nix(session):
+    """Com mais de um SAP aberto (outro ambiente, outro mandante), a primeira janela pode não ter o
+    NIXNFSE. Testa a primeira e, se ela não abrir a transação, as outras janelas abertas."""
+    global SESSAO_ESCOLHIDA
+    tentadas = []
+    candidatas = [session] + [s for s in _todas_as_sessoes() if s is not session]
+    for s in candidatas:
+        try:
+            if any(s.Id == t.Id for t in tentadas):
+                continue
+        except Exception:
+            pass
+        tentadas.append(s)
+        try:
+            abrir_selecao(s)
+        except TransacaoNixIndisponivel:
+            print(f"  O SAP {_nome_da_sessao(s)} não tem a transação NIXNFSE.")
+            continue
+        if s is not session:
+            print(f"  Usando o SAP {_nome_da_sessao(s)}, onde o NIXNFSE abre.")
+        SESSAO_ESCOLHIDA = s
+        return s
+    raise TransacaoNixIndisponivel("nenhum SAP aberto tem a transação NIXNFSE ("
+                                   + ", ".join(_nome_da_sessao(s) for s in tentadas) + ")")
 
 
 def esperar_pdf_pronto(caminho, timeout=TIMEOUT_PDF, intervalo=INTERVALO_POLL):
@@ -504,6 +641,7 @@ def _varrer_pasta(raiz):
 _PASTAS = None
 _PASTA_TRAVADA = False
 _ORIGENS_USADAS = {}   # impede reaproveitar o mesmo temporário em outra nota
+_ULTIMA_ORIGEM = {"caminho": ""}   # de onde veio o último PDF capturado (para fechar a aba do Adobe)
 
 
 def calibrar_pastas():
@@ -594,6 +732,7 @@ def capturar_pdf_novo(foto_antes, caminho_destino,
             candidatos.sort(reverse=True)
             _, origem, tamanho = candidatos[0]
             if _copiar_com_retry(origem, caminho_destino):
+                _ULTIMA_ORIGEM["caminho"] = origem
                 try:
                     _ORIGENS_USADAS[origem] = (os.path.getmtime(origem), tamanho)
                 except OSError:
@@ -672,6 +811,11 @@ def salvar_via_pywinauto(caminho_completo):
             dlg.type_keys("{ENTER}")
         return True
     except Exception as e:
+        # Só digita se a janela da frente for mesmo o "Salvar como". Antes digitava às cegas e o Ctrl+A /
+        # Ctrl+V / Enter podiam cair no SAP ou em outro programa.
+        if not re.search(r"Salvar como|Save As|Salvar Saída de Impressão", _titulo_da_frente(), re.I):
+            print(f"  pywinauto erro: {e} — a janela de salvar não está na frente; não digitei nada")
+            return False
         print(f"  pywinauto erro: {e} — tentando fallback pyautogui...")
         pyperclip.copy(caminho_completo)
         pyautogui.hotkey("ctrl", "a")
@@ -680,6 +824,57 @@ def salvar_via_pywinauto(caminho_completo):
         time.sleep(0.3)
         pyautogui.press("enter")
         return False
+
+
+def _titulo_da_frente():
+    try:
+        import win32gui
+        return win32gui.GetWindowText(win32gui.GetForegroundWindow()) or ""
+    except Exception:
+        return ""
+
+
+def _trazer_para_frente(janela):
+    """
+    Põe a janela na frente. O Windows recusa o SetForegroundWindow quando outro programa está em foco
+    ("SetForegroundWindow: No error message"); aí usa o jeito que o Windows aceita: liga a fila de teclado
+    do programa da frente à nossa por um instante. Devolve True só se a janela ficou mesmo na frente.
+    """
+    try:
+        import ctypes
+        import win32api
+        import win32con
+        import win32gui
+        import win32process
+        hwnd = janela.handle
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        try:
+            janela.set_focus()
+        except Exception:
+            pass
+        if win32gui.GetForegroundWindow() != hwnd:
+            frente = win32gui.GetForegroundWindow()
+            t_frente = win32process.GetWindowThreadProcessId(frente)[0] if frente else 0
+            t_eu = win32api.GetCurrentThreadId()
+            ligou = bool(t_frente and t_frente != t_eu and
+                         ctypes.windll.user32.AttachThreadInput(t_eu, t_frente, True))
+            try:
+                win32gui.BringWindowToTop(hwnd)
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            finally:
+                if ligou:
+                    ctypes.windll.user32.AttachThreadInput(t_eu, t_frente, False)
+        time.sleep(0.3)
+        return win32gui.GetForegroundWindow() == hwnd
+    except Exception:
+        try:
+            janela.set_focus()
+            return True
+        except Exception:
+            return False
 
 
 def salvar_nfse_fallback(session, caminho_completo):
@@ -695,12 +890,103 @@ def salvar_nfse_fallback(session, caminho_completo):
 
 
 # ---------------- navegação no NIXNFSE ----------------
-def abrir_selecao(session):
-    session.findById("wnd[0]/tbar[0]/okcd").Text = "/nNIXNFSE"
+class TransacaoNixIndisponivel(RuntimeError):
+    """O SAP desta pessoa não abre o NIXNFSE: não adianta tentar nota por nota."""
+
+
+CAMPO_OCORRENCIA_NIX = "wnd[0]/usr/ssubSUB_SEL:/MIDAS/NIXNFSE_COCKPIT:0001/txtS_OCOR-LOW"
+ARVORE_MENU = "wnd[0]/usr/cntlIMAGE_CONTAINER/shellcont/shell/shellcont[0]/shell"
+# códigos para tentar digitar; o que abrir fica guardado para as próximas notas
+TRANSACOES_NIX = ["/MIDAS/NIXNFSE", "NIXNFSE", "/MIDAS/NIXNFSE_COCKPIT"]
+TRANSACAO_NIX_ACHADA = None
+ITEM_MENU_NIX = None          # chave do item do menu/favoritos que abriu o NIX, quando foi por lá
+
+
+def _na_selecao_nix(session):
+    try:
+        session.findById(CAMPO_OCORRENCIA_NIX)
+        return True
+    except Exception:
+        return False
+
+
+def _digitar_transacao(session, codigo):
+    session.findById("wnd[0]/tbar[0]/okcd").Text = "/n" + codigo
     session.findById("wnd[0]").sendVKey(0)
-    session.findById(
-        "wnd[0]/usr/cntlIMAGE_CONTAINER/shellcont/shell/shellcont[0]/shell"
-    ).doubleClickNode("F00003")
+    return _na_selecao_nix(session)
+
+
+def _pelo_menu(session, so_esta=None):
+    """Devolve a chave do item que abriu o NIX (ou None). Entra pelo Easy Access: primeiro um item do menu/favoritos com NIX e NFS no nome, depois o 3º
+    favorito (F00003), que era o caminho antigo."""
+    session.findById("wnd[0]/tbar[0]/okcd").Text = "/n"
+    session.findById("wnd[0]").sendVKey(0)
+    try:
+        arvore = session.findById(ARVORE_MENU)
+    except Exception:
+        return None
+    if so_esta:
+        try:
+            arvore.doubleClickNode(so_esta)
+            return so_esta if _na_selecao_nix(session) else None
+        except Exception:
+            return None
+    candidatos = []
+    try:
+        chaves = arvore.GetAllNodeKeys()
+        for i in range(chaves.Count if hasattr(chaves, "Count") else len(chaves)):
+            chave = chaves(i) if hasattr(chaves, "Count") else chaves[i]
+            texto = str(arvore.GetNodeTextByKey(chave) or "").upper()
+            if "NIX" in texto and ("NFS" in texto or "COCKPIT" in texto):
+                candidatos.append(chave)
+    except Exception:
+        pass
+    for chave in candidatos + ["F00003"]:
+        try:
+            arvore.doubleClickNode(chave)
+        except Exception:
+            continue
+        if _na_selecao_nix(session):
+            return chave
+        session.findById("wnd[0]/tbar[0]/okcd").Text = "/n"
+        session.findById("wnd[0]").sendVKey(0)
+        try:
+            arvore = session.findById(ARVORE_MENU)
+        except Exception:
+            return None
+    return None
+
+
+def abrir_selecao(session):
+    """Abre a tela de seleção do NIX (cockpit de NFS-e). Tenta o código já achado, os códigos conhecidos
+    e, por fim, o menu/favoritos. Só desiste (TransacaoNixIndisponivel) se nada abrir a tela."""
+    global TRANSACAO_NIX_ACHADA, ITEM_MENU_NIX
+    if ITEM_MENU_NIX and _pelo_menu(session, so_esta=ITEM_MENU_NIX):
+        return
+    if TRANSACAO_NIX_ACHADA and _digitar_transacao(session, TRANSACAO_NIX_ACHADA):
+        return
+    for codigo in TRANSACOES_NIX:
+        if codigo != TRANSACAO_NIX_ACHADA and _digitar_transacao(session, codigo):
+            if TRANSACAO_NIX_ACHADA != codigo:
+                print(f"  NIX aberto pela transação {codigo}")
+            TRANSACAO_NIX_ACHADA = codigo
+            return
+    chave = _pelo_menu(session)
+    if chave:
+        ITEM_MENU_NIX = chave
+        try:
+            codigo = str(session.Info.Transaction or "").strip()
+        except Exception:
+            codigo = ""
+        print(f"  NIX aberto pelo menu do SAP (item {chave}"
+              + (f", transação {codigo}" if codigo else "") + ")")
+        return
+    try:
+        texto = str(session.findById("wnd[0]/sbar").Text or "").strip()
+    except Exception:
+        texto = ""
+    raise TransacaoNixIndisponivel("o SAP não abriu o NIX de NFS-e (tentei " + ", ".join(TRANSACOES_NIX)
+                                   + " e o menu/favoritos" + (f"; o SAP disse: {texto}" if texto else "") + ")")
 
 
 def voltar_para_selecao(session):
@@ -763,12 +1049,45 @@ def baixar_notas_sap(registros):
     print(f"  Notas a processar: {total}")
     print("=" * 64)
 
+    # Memória: o que já está na pasta (PDF válido) não é baixado de novo. Assim dá para rodar de novo
+    # depois de uma parada ou de uma atualização, e só vai o que falta.
+    dados_relatorio = []
+    ja_baixadas = [r for r in registros if pdf_valido(os.path.join(PASTA_DESTINO, f"{r['nome_unico']}.pdf"))]
+    if ja_baixadas:
+        print(f"  {len(ja_baixadas)} nota(s) já estão na pasta: não serão baixadas de novo.")
+        for n, r in enumerate(ja_baixadas, start=1):
+            dados_relatorio.append({"linha": r["linha"], "ocorrencia": r["ocorrencia"], "nota": r["nota"],
+                                    "arquivo": r["nome_unico"], "tipo": TIPO_SAP, "status": "OK",
+                                    "obs": "já estava na pasta"})
+            print(f"[já baixada {n}/{len(ja_baixadas)}] Ocorrência {r['ocorrencia']} → ✔ já estava na pasta")
+        nomes = {r["nome_unico"] for r in ja_baixadas}
+        registros = [r for r in registros if r["nome_unico"] not in nomes]
+        total = len(registros)
+        if not registros:
+            print("  Nada para baixar no SAP: todas já estão na pasta.")
+            return dados_relatorio
+    print(f"  A baixar agora: {total}")
+
     calibrar_pastas()
     session = conectar_sap()
+    try:
+        session = escolher_sessao_nix(session)
+    except TransacaoNixIndisponivel as e:
+        for r2 in registros:
+            dados_relatorio.append({"linha": r2["linha"], "ocorrencia": r2["ocorrencia"], "nota": r2["nota"],
+                                    "arquivo": r2["nome_unico"], "tipo": TIPO_PORTAL,
+                                    "status": "NIXNFSE indisponível", "obs": f"{e} — será baixada no portal"})
+        print("\n" + "!" * 64)
+        print(f"  {e}.")
+        print(f"  A etapa do SAP foi pulada e as {len(registros)} nota(s) seguem para o portal.")
+        print("  Abra o SAP no mesmo ambiente de quem já usa o programa (mesma entrada no SAP Logon")
+        print("  e mesmo mandante) ou peça o acesso ao NIX.")
+        print("!" * 64 + "\n")
+        dados_relatorio.sort(key=lambda d: (d["linha"] if isinstance(d["linha"], (int, float)) else 0))
+        return dados_relatorio
     if USAR_FALLBACK_PYAUTOGUI:
         session.findById("wnd[0]").maximize()
 
-    dados_relatorio = []
     selecao_pronta = False
     inicio_geral = time.time()
     processadas = cont_ok = cont_portal = 0
@@ -849,6 +1168,16 @@ def baixar_notas_sap(registros):
             limpar_extras(PASTA_DESTINO, nome_base)
 
             if pdf_valido(caminho):
+                # (quem chama sem o nº da nota, como o Correção de Pedidos, manda a ocorrência no lugar dele)
+                certo, motivo_errado = conferir_nota_do_pdf(caminho, num_nota) if num_nota != ocorrencia \
+                    else (True, "")
+                if not certo:
+                    print(f"{prefixo} → ✘ {motivo_errado}: descartado")
+                    try:
+                        os.remove(caminho)
+                    except Exception:
+                        pass
+            if pdf_valido(caminho):
                 obs = caminho
                 if ocorrencia != ocorrencia_bruta:
                     obs += f"  (ocorrência original: {ocorrencia_bruta} → usada: {ocorrencia})"
@@ -870,6 +1199,22 @@ def baixar_notas_sap(registros):
                 print(f"{prefixo} → PORTAL (PDF não capturado no SAP) "
                       f"[{time.time() - inicio_nota:.1f}s]")
 
+        except TransacaoNixIndisponivel as e:
+            restantes = registros[processadas - 1:]
+            for r2 in restantes:
+                dados_relatorio.append({"linha": r2["linha"], "ocorrencia": r2["ocorrencia"], "nota": r2["nota"],
+                                        "arquivo": r2["nome_unico"], "tipo": TIPO_PORTAL,
+                                        "status": "NIXNFSE indisponível",
+                                        "obs": f"{e} — será baixada no portal"})
+            cont_portal += len(restantes)
+            print("\n" + "!" * 64)
+            print(f"  O SAP respondeu: {e}")
+            print("  Este SAP não abre a transação NIXNFSE, então a etapa do SAP foi pulada")
+            print(f"  e as {len(restantes)} nota(s) seguem para o portal.")
+            print("  Confira se o SAP aberto é o mesmo ambiente de quem já usa o programa")
+            print("  (mesma entrada no SAP Logon e mesmo mandante) e se você tem acesso ao NIX.")
+            print("!" * 64 + "\n")
+            break
         except Exception as e:
             dados_relatorio.append({**base_rel, "tipo": TIPO_PORTAL, "status": "Erro no SAP",
                                     "obs": f"{e} — será baixada no portal"})
@@ -884,6 +1229,7 @@ def baixar_notas_sap(registros):
     if total:
         print(f"\nSAP concluído em {formatar_duracao(duracao)} "
               f"({duracao / total:.1f}s por nota em média).")
+    dados_relatorio.sort(key=lambda d: (d["linha"] if isinstance(d["linha"], (int, float)) else 0))
     return dados_relatorio
 
 
@@ -1402,6 +1748,422 @@ def processar_portal(pendentes):
     return resultados
 
 
+# =====================================================================
+#     ETAPA 2b — CV04N (o que não saiu nem no NIXNFSE nem no portal)
+# =====================================================================
+# Gravação da equipe: CV04N -> nº do documento = ocorrência -> F8 -> duplo clique no documento ->
+# duplo clique no arquivo (abre o PDF no Adobe). O SAP copia o arquivo para uma pasta temporária antes de
+# abrir no Adobe: o programa pega essa cópia (mesma captura da etapa do SAP) e salva na pasta das notas.
+USAR_CV04N = True
+TIMEOUT_CAPTURA_CV04N = 30.0
+# O SAP grava o original numa pasta fixa (ex.: C:\temp\IMGNFE.PDF) e, antes, abre a janela "Segurança SAPGUI"
+# ("O sistema está tentando substituir o seguinte file... Permitir / Rejeitar") - às vezes mais de uma vez.
+PASTAS_CV04N = [r"C:\temp", r"C:\Temp"]
+TITULOS_SEGURANCA = r"(?i).*(Seguran.a.*SAP|SAP.*Seguran.a|SAP.*Security|Security.*SAP).*"
+BOTAO_PERMITIR = re.compile(r"^\s*&?(Permitir|Allow)\b", re.I)
+CV04N_CAMPO = ("wnd[0]/usr/tabsMAINSTRIP/tabpTAB1/ssubSUBSCRN:SAPLCV100:0401/subSCR_MAIN:SAPLCV100:0402/"
+               "ctxtSTDOKNR-LOW")
+CV04N_GRID = "wnd[0]/usr/cntlGRID1/shellcont/shell/shellcont[1]/shell/shellcont[1]/shell"
+CV04N_ARQUIVOS = ("wnd[0]/usr/tabsTAB_MAIN/tabpTSMAIN/ssubSCR_MAIN:SAPLCV110:0102/cntlCTL_FILES1/shellcont/shell/"
+                  "shellcont[1]/shell[1]")
+
+
+class VigiaSegurancaSAP:
+    """Enquanto a CV04N roda, responde "Permitir" nas janelas "Segurança SAPGUI" (são do Windows, não do
+    SAP Scripting: a gravação do SAP não pega, e o duplo clique fica esperando por elas). Não marca
+    "Memorizar minha decisão": cada vez é só aquela permissão."""
+
+    def __init__(self):
+        import threading
+        self.parar = threading.Event()
+        self.cliques = 0
+        self.thread = threading.Thread(target=self._vigiar, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.parar.set()
+        self.thread.join(timeout=2)
+
+    def _vigiar(self):
+        vistas = set()
+        while not self.parar.is_set():
+            try:
+                for janela in Desktop(backend="win32").windows(title_re=TITULOS_SEGURANCA, visible_only=True):
+                    self._permitir(janela, vistas)
+            except Exception:
+                pass
+            self.parar.wait(0.25)
+
+    @staticmethod
+    def _botoes(janela):
+        try:
+            return [(c, (c.window_text() or "").strip()) for c in janela.children() if c.class_name() == "Button"]
+        except Exception:
+            return []
+
+    def _permitir(self, janela, vistas):
+        """Clica SÓ no "Permitir": pelo botão (sem precisar da janela na frente) e, se o botão não for um botão
+        comum do Windows, pela automação de interface. Nunca manda teclas para uma janela que não está na frente
+        (a tecla ia parar em outro lugar, a pergunta ficava aberta e o SAP acabava recusando sozinho)."""
+        titulo = ""
+        try:
+            titulo = janela.window_text()
+        except Exception:
+            pass
+        botoes = self._botoes(janela)
+        for botao, texto in botoes:
+            if BOTAO_PERMITIR.match(texto):
+                try:
+                    botao.click()                       # BM_CLICK: vai direto no botão, com ou sem foco
+                    self.cliques += 1
+                    print(f"    segurança do SAP ({titulo}): cliquei em \"{texto.replace('&', '')}\"")
+                    return
+                except Exception:
+                    break
+        try:                                            # botão desenhado (não é Button do Windows): UIA
+            from pywinauto import Desktop as _D
+            uia = _D(backend="uia").window(handle=janela.handle)
+            for b in uia.descendants(control_type="Button"):
+                if BOTAO_PERMITIR.match(b.window_text() or ""):
+                    b.invoke()
+                    self.cliques += 1
+                    print(f"    segurança do SAP ({titulo}): cliquei em \"Permitir\" (automação de interface)")
+                    return
+        except Exception:
+            pass
+        if janela.handle not in vistas:
+            vistas.add(janela.handle)
+            print(f"    segurança do SAP ({titulo}): não achei o botão Permitir. Botões: "
+                  f"{[x for _b, x in botoes] or 'nenhum botão comum'}")
+        try:
+            if _trazer_para_frente(janela):             # só com a janela de segurança na frente
+                janela.type_keys("%p")
+                self.cliques += 1
+        except Exception:
+            pass
+
+
+def _foto_pdfs_cv04n():
+    """{caminho: (mtime, tamanho)} dos PDFs nas pastas onde a CV04N grava (e no temp do Windows)."""
+    vistos = {}
+    for pasta in [*PASTAS_CV04N, tempfile.gettempdir()]:
+        try:
+            with os.scandir(pasta) as it:
+                for e in it:
+                    if e.is_file() and e.name.lower().endswith(".pdf"):
+                        st = e.stat()
+                        vistos[e.path] = (st.st_mtime, st.st_size)
+        except OSError:
+            continue
+    return vistos
+
+
+def _capturar_pdf_cv04n(antes, caminho, timeout=TIMEOUT_CAPTURA_CV04N):
+    """Espera um PDF novo (ou o IMGNFE.PDF regravado) ficar estável e copia para a pasta das notas."""
+    fim = time.time() + timeout
+    leituras = {}
+    while time.time() < fim:
+        for arq, (mtime, tamanho) in _foto_pdfs_cv04n().items():
+            if antes.get(arq) == (mtime, tamanho) or tamanho < TAMANHO_MINIMO_PDF:
+                continue
+            if not pdf_valido(arq):
+                continue
+            anterior, repete = leituras.get(arq, (None, 0))
+            repete = repete + 1 if anterior == tamanho else 0
+            leituras[arq] = (tamanho, repete)
+            if repete >= LEITURAS_ESTAVEIS and _copiar_com_retry(arq, caminho):
+                _ULTIMA_ORIGEM["caminho"] = arq
+                return True
+        time.sleep(0.3)
+    return False
+
+
+def _colecao(c):
+    """Lista de uma coleção do SAP Scripting (o win32com às vezes não deixa iterar direto)."""
+    try:
+        return [str(x) for x in c]
+    except Exception:
+        pass
+    try:
+        return [str(c.Item(i)) for i in range(int(c.Count))]
+    except Exception:
+        return []
+
+
+def _nos_pdf(arvore):
+    """Chaves dos arquivos PDF na lista "Originais" do documento. A CV04N costuma trazer o PDF e o XML da
+    nota, às vezes repetidos muitas vezes: só os PDFs interessam (abrir o XML não adianta)."""
+    try:
+        colunas = _colecao(arvore.GetColumnNames())
+    except Exception:
+        colunas = []
+    pdfs = []
+    for chave in _colecao(arvore.GetAllNodeKeys()):
+        textos = []
+        try:
+            textos.append(str(arvore.GetNodeTextByKey(chave) or ""))
+        except Exception:
+            pass
+        for col in colunas:
+            try:
+                textos.append(str(arvore.GetItemText(chave, col) or ""))
+            except Exception:
+                pass
+        textos = [t.strip().upper() for t in textos if t and t.strip()]
+        nomes = [t for t in textos if re.search(r"\.(PDF|XML)$", t)]
+        if nomes:                              # o nome do arquivo decide (IMGNFE.PDF x XMLNFE.XML)
+            if nomes[0].endswith(".PDF"):
+                pdfs.append(chave)
+        elif "PDF" in textos and "XML" not in textos:     # senão, a coluna "Aplic."
+            pdfs.append(chave)
+    return pdfs
+
+
+def _barra_sap(session):
+    try:
+        return str(session.findById("wnd[0]/sbar").Text or "").strip()
+    except Exception:
+        return ""
+
+
+def _janelas_adobe():
+    try:
+        return [w for w in Desktop(backend="win32").windows()
+                if re.search(r"Adobe|Acrobat", w.window_text() or "", re.I) and w.is_visible()]
+    except Exception:
+        return []
+
+
+def _fechar_aba_adobe(nome_arquivo):
+    """Fecha só a aba do PDF que o programa abriu (Ctrl+W), para o Adobe não acumular abas."""
+    if not nome_arquivo:
+        return
+    base = os.path.splitext(os.path.basename(nome_arquivo))[0].lower()
+    for w in _janelas_adobe():
+        if base and base in (w.window_text() or "").lower():
+            try:
+                if _trazer_para_frente(w):          # Ctrl+W só com o Adobe na frente (nunca no SAP)
+                    pyautogui.hotkey("ctrl", "w")
+                    time.sleep(0.5)
+            except Exception:
+                pass
+            return
+
+
+def _preso(arquivo):
+    """True se outro programa (o Adobe) está com o arquivo aberto: o SAP não consegue gravar por cima."""
+    if not os.path.exists(arquivo):
+        return False
+    try:
+        with open(arquivo, "r+b"):
+            return False
+    except OSError:
+        return True
+
+
+def _fechar_aba_sem_foco(nome_arquivo):
+    """Ctrl+W enviado direto para a janela do Adobe que mostra o arquivo (não precisa estar na frente)."""
+    base = os.path.splitext(os.path.basename(nome_arquivo))[0].lower()
+    for w in _janelas_adobe():
+        if base and base in (w.window_text() or "").lower():
+            try:
+                w.send_keystrokes("^w")
+            except Exception:
+                pass
+
+
+def _liberar_copia_cv04n():
+    """
+    A CV04N grava sempre o mesmo arquivo (C:\\temp\\IMGNFE.PDF). Se o Adobe ainda está com o da nota anterior
+    aberto, o SAP não consegue gravar o novo: pergunta se pode substituir e, mesmo com "Permitir", a gravação não
+    acontece (foi o que travou a nota 100985953 e as notas que pareciam "rejeitadas"). Antes de cada nota, fecha
+    a aba que ficou aberta. Devolve False se não conseguiu liberar o arquivo.
+    """
+    livre = True
+    for pasta in PASTAS_CV04N:
+        arq = os.path.join(pasta, "IMGNFE.PDF")
+        for tentativa in range(4):
+            if not _preso(arq):
+                break
+            if tentativa % 2 == 0:
+                _fechar_aba_sem_foco(arq)
+            else:
+                _fechar_aba_adobe(arq)
+            time.sleep(0.8)
+        if _preso(arq):
+            livre = False
+            print(f"    atenção: o Adobe ainda está com {arq} aberto")
+    return livre
+
+
+def _salvar_pelo_adobe(caminho):
+    """Reserva: o PDF abriu no Adobe mas a cópia temporária não apareceu -> Salvar como (Ctrl+Shift+S)."""
+    janelas = _janelas_adobe()
+    if not janelas:
+        return False
+    try:
+        if not _trazer_para_frente(janelas[0]):
+            print("    Adobe: não consegui trazer a janela para a frente; não digitei nada")
+            return False
+        time.sleep(0.4)
+        pyautogui.hotkey("ctrl", "shift", "s")
+        time.sleep(1.5)
+        salvar_via_pywinauto(caminho)
+        return esperar_pdf_pronto(caminho, timeout=15)
+    except Exception as e:
+        print(f"    Adobe: não consegui salvar ({e})")
+        return False
+
+
+def _baixar_uma_cv04n(session, ocorrencia, caminho):
+    """(ok, motivo)."""
+    if not _liberar_copia_cv04n():
+        # com a nota anterior presa no Adobe, o SAP não grava a nova e o Adobe mostraria a ANTERIOR: salvar
+        # daria a nota errada com o nome desta ocorrência. Melhor não baixar e dizer o porquê.
+        return False, ("o Adobe ficou com a nota anterior aberta (C:\\temp\\IMGNFE.PDF): feche o Adobe e rode "
+                       "de novo para baixar esta")
+    session.findById("wnd[0]/tbar[0]/okcd").Text = "/nCV04N"
+    session.findById("wnd[0]").sendVKey(0)
+    campo = session.findById(CV04N_CAMPO)
+    campo.Text = str(ocorrencia)
+    session.findById("wnd[0]").sendVKey(0)
+    session.findById("wnd[0]/tbar[1]/btn[8]").press()
+    time.sleep(0.5)
+    grid = None
+    try:
+        grid = session.findById(CV04N_GRID)
+    except Exception:
+        pass
+    if grid is not None:
+        try:
+            if int(grid.RowCount or 0) == 0:
+                return False, "não encontrada na CV04N"
+            grid.currentCellRow = 0
+        except Exception:
+            pass
+        grid.currentCellColumn = "DOKNR"
+        grid.doubleClickCurrentCell()
+    try:
+        arvore = session.findById(CV04N_ARQUIVOS)
+    except Exception:
+        return False, _barra_sap(session) or "não encontrada na CV04N"
+    pdfs = _nos_pdf(arvore)
+    if not pdfs:
+        # não deu para ler a lista (ou ela não diz o tipo): vai pela posição da gravação, como antes
+        pdfs = ["          2", "          1"]
+        print("    não consegui identificar o PDF na lista de originais: tentando pela posição")
+    elif len(pdfs) > 1:
+        print(f"    {len(pdfs)} PDFs iguais na lista de originais: abrindo só o primeiro")
+    for no in pdfs[:2]:                    # o primeiro PDF; se ele não vier, mais um
+        foto = tirar_foto()
+        foto_cv04n = _foto_pdfs_cv04n()
+        try:
+            arvore.selectNode(no)
+            arvore.topNode = no
+            arvore.doubleClickNode(no)
+        except Exception:
+            continue
+        try:                               # pergunta do SAP antes de abrir (aplicativo/visualização): confirma
+            session.findById("wnd[1]").sendVKey(0)
+        except Exception:
+            pass
+        if _capturar_pdf_cv04n(foto_cv04n, caminho) or capturar_pdf_novo(foto, caminho, timeout=5):
+            _fechar_aba_adobe(_ULTIMA_ORIGEM["caminho"])
+            return True, ""
+    if not _janelas_adobe():
+        return False, "o arquivo da CV04N não abriu como PDF"
+    print("    cópia temporária não apareceu; salvando pelo Adobe (não mexa no computador agora)...")
+    if _salvar_pelo_adobe(caminho) and pdf_valido(caminho):
+        return True, ""
+    return False, "o PDF abriu pela CV04N, mas não consegui salvar"
+
+
+def _sap_caiu(erro) -> bool:
+    """Conexão com o SAP perdida (ele fechou ou travou): não adianta seguir para a próxima nota."""
+    texto = str(erro)
+    return any(x in texto for x in ("-2147023174", "-2147417848", "-2147023170", "RPC",
+                                    "objeto chamado foi desconectado", "object invoked has disconnected"))
+
+
+def baixar_notas_cv04n(pendentes):
+    """pendentes: [{"linha", "ocorrencia", "arquivo"}]. Devolve {linha: {"status", "obs"}} só com o resultado
+    da CV04N (OK ou o motivo)."""
+    _carregar_libs_sap()
+    os.makedirs(PASTA_DESTINO, exist_ok=True)
+    calibrar_pastas()
+    session = conectar_sap()
+    total = len(pendentes)
+    print("=" * 64)
+    print(f"  CV04N — {total} nota(s) que não saíram pelo NIXNFSE nem pelo portal")
+    print("=" * 64)
+    resultados = {}
+    for n, item in enumerate(pendentes, start=1):
+        nome = item.get("arquivo") or item["ocorrencia"]
+        caminho = os.path.join(PASTA_DESTINO, f"{nome}.pdf")
+        inicio = time.time()
+        prefixo = f"[CV04N {n}/{total}] Ocorrência {item['ocorrencia']}"
+        try:
+            with VigiaSegurancaSAP():
+                ok, motivo = _baixar_uma_cv04n(session, item["ocorrencia"], caminho)
+        except Exception as e:
+            if _sap_caiu(e):
+                print(f"{prefixo} → ✘ o SAP fechou ou travou no meio (a conexão com ele caiu).")
+                print("    Parei a CV04N aqui. Abra o SAP de novo, faça login e rode outra vez: "
+                      "só as notas que faltam são baixadas.")
+                for resto in pendentes[n - 1:]:
+                    resultados[resto["linha"]] = {"status": "ERRO: o SAP fechou no meio da CV04N",
+                                                  "obs": "o SAP fechou no meio da CV04N"}
+                break
+            ok, motivo = False, f"erro na CV04N: {e}"
+        limpar_extras(PASTA_DESTINO, nome)
+        if ok and pdf_valido(caminho):
+            nota_esperada = item.get("nota") or ""
+            certo, motivo_errado = conferir_nota_do_pdf(caminho, nota_esperada) \
+                if nota_esperada and nota_esperada != item["ocorrencia"] else (True, "")
+            if not certo:
+                ok, motivo = False, motivo_errado
+                try:
+                    os.remove(caminho)
+                except Exception:
+                    pass
+        if ok and pdf_valido(caminho):
+            resultados[item["linha"]] = {"status": "OK", "obs": f"{caminho} (CV04N)"}
+            print(f"{prefixo} → ✔ {nome}.pdf salvo [{time.time() - inicio:.1f}s]")
+        else:
+            resultados[item["linha"]] = {"status": f"ERRO: {motivo}", "obs": motivo}
+            print(f"{prefixo} → ✘ {motivo} [{time.time() - inicio:.1f}s]")
+    try:
+        session.findById("wnd[0]/tbar[0]/okcd").Text = "/n"
+        session.findById("wnd[0]").sendVKey(0)
+    except Exception:
+        pass
+    return resultados
+
+
+def tentar_cv04n(pendentes, resultados):
+    """Depois do portal: o que ainda não saiu vai para a CV04N. Junta os resultados (o motivo do portal fica)."""
+    if not USAR_CV04N:
+        return resultados
+    faltam = [p for p in pendentes if (resultados.get(p["linha"]) or {}).get("status") != "OK"]
+    if not faltam:
+        return resultados
+    try:
+        cv = baixar_notas_cv04n(faltam)
+    except Exception as e:
+        print(f"\nCV04N não rodou: {e}")
+        return resultados
+    for linha, r in cv.items():
+        antes = resultados.get(linha)
+        if r["status"] == "OK" or antes is None:
+            resultados[linha] = r
+        else:
+            resultados[linha] = {"status": antes["status"], "obs": f"{antes.get('obs', '')} | CV04N: {r['obs']}"}
+    return resultados
+
+
 def imprimir_resumo_nix(resultados):
     ok    = [r for r in resultados.values() if r["status"] == "OK"]
     erros = [r for r in resultados.values() if r["status"] != "OK"]
@@ -1542,14 +2304,16 @@ def fluxo_sap(registros=None):
 
 
 def fluxo_nix():
-    if not URL_NIX:
-        print("NIX_URL não configurada no .env — etapa do portal web não pode rodar.")
-        return
     pendentes = ler_pendentes_portal()
     if not pendentes:
         print("Nada para baixar no portal — tudo saiu pelo SAP.")
         return
-    resultados = processar_portal(pendentes)
+    if URL_NIX:
+        resultados = processar_portal(pendentes)
+    else:
+        print("NIX_URL não configurada — pulando o portal web e indo direto para a CV04N.")
+        resultados = {}
+    resultados = tentar_cv04n(pendentes, resultados)
     atualizar_relatorio(resultados)
     imprimir_resumo_nix(resultados)
 

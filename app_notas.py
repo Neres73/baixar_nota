@@ -144,6 +144,7 @@ def avisar_etapa(nome, funcao):
 
 nucleo.baixar_notas_sap = avisar_etapa("sap", nucleo.baixar_notas_sap)
 nucleo.processar_portal = avisar_etapa("portal", nucleo.processar_portal)
+nucleo.baixar_notas_cv04n = avisar_etapa("cv04n", nucleo.baixar_notas_cv04n)
 nucleo.verificar = avisar_etapa("conferencia", nucleo.verificar)
 
 
@@ -162,6 +163,34 @@ def salvar_config(dados):
         ARQUIVO_CONFIG.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+def area_de_trabalho():
+    """A Área de Trabalho de verdade (em muitas empresas ela fica dentro do OneDrive)."""
+    if sys.platform == "win32":
+        try:
+            class GUID(ctypes.Structure):
+                _fields_ = [("d1", ctypes.c_ulong), ("d2", ctypes.c_ushort), ("d3", ctypes.c_ushort),
+                            ("d4", ctypes.c_ubyte * 8)]
+            desktop = GUID(0xB4BFCC3A, 0xDB2C, 0x424C, (ctypes.c_ubyte * 8)(0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87,
+                                                                              0xC6, 0x41))
+            caminho = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(desktop), 0, None,
+                                                          ctypes.byref(caminho)) == 0:
+                texto = caminho.value
+                ctypes.windll.ole32.CoTaskMemFree(caminho)
+                if texto and os.path.isdir(texto):
+                    return texto
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
+def pasta_da_planilha(planilha):
+    """Pasta na Área de Trabalho com o nome da planilha (sem a extensão)."""
+    nome = os.path.splitext(os.path.basename(planilha or ""))[0]
+    nome = re.sub(r'[<>:"/\\|?*]', "-", nome).strip(" .")
+    return os.path.join(area_de_trabalho(), nome) if nome else ""
 
 
 def aplicar_icone(janela):
@@ -270,10 +299,12 @@ RE_VERIF = {
     "total": re.compile(r"Linhas na planilha\s*:\s*(\d+)"),
 }
 
-ETAPAS = [("sap", "SAP"), ("portal", "Portal"), ("conferencia", "Conferência")]
+ETAPAS = [("sap", "SAP"), ("portal", "Portal"), ("cv04n", "CV04N"), ("conferencia", "Conferência")]
 TEXTOS_ETAPA = {
     "sap": ("Baixando no SAP", "Não mexa no SAP enquanto isso."),
     "portal": ("Baixando no portal", "O navegador abre sozinho. Pode deixar ele trabalhar."),
+    "cv04n": ("Procurando na CV04N", "As que não saíram no SAP nem no portal: o PDF abre no Adobe e é salvo "
+                                     "na pasta. Não mexa no SAP enquanto isso."),
     "conferencia": ("Conferindo a pasta", "Vendo se cada nota da planilha tem o seu PDF."),
 }
 
@@ -291,6 +322,9 @@ class App(ctk.CTk):
         cfg = carregar_config()
         self.planilha = cfg.get("planilha", "")
         self.pasta = cfg.get("pasta", "")
+        self.pasta_automatica = cfg.get("pasta_automatica", True)   # pasta com o nome da planilha
+        if self.pasta_automatica and self.planilha:
+            self.pasta = pasta_da_planilha(self.planilha)
         self.url_portal = limpar_url(cfg.get("url_nix", "")) or URL_PORTAL_PADRAO
 
         self.contagem = {"ok": 0, "portal": 0, "erro": 0}
@@ -319,6 +353,8 @@ class App(ctk.CTk):
 
         self.passo_planilha.mostrar(self.planilha)
         self.passo_pasta.mostrar(self.pasta)
+        if self.pasta_automatica:
+            self.chk_auto.select()
         self.protocol("WM_DELETE_WINDOW", self._ao_fechar)
 
         self.after(100, self._processar_fila)
@@ -353,6 +389,10 @@ class App(ctk.CTk):
         self.passo_pasta = PassoEscolha(self.miolo, 2, "Escolha onde salvar as notas",
                                         "Nenhuma pasta escolhida", self._escolher_pasta)
         self.passo_pasta.pack(fill="x", pady=(0, 18))
+        self.chk_auto = ctk.CTkCheckBox(self.passo_pasta, text="Criar na Área de Trabalho uma pasta com o nome "
+                                                               "da planilha", font=fonte(12), text_color=SUAVE,
+                                        checkbox_width=18, checkbox_height=18, command=self._mudou_automatica)
+        self.chk_auto.grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 12))
 
     def _montar_botao_principal(self):
         self.btn_principal = ctk.CTkButton(
@@ -361,7 +401,7 @@ class App(ctk.CTk):
             font=fonte(17, "bold"),
             command=lambda: self._rodar("Baixar todas as notas", nucleo.fluxo_completo))
         self.btn_principal.pack(fill="x")
-        ctk.CTkLabel(self.miolo, text="Primeiro o SAP, depois o portal para o que faltar, e no fim uma conferência.",
+        ctk.CTkLabel(self.miolo, text="Primeiro o SAP, depois o portal e a CV04N para o que faltar, e no fim uma conferência.",
                      font=fonte(12), text_color=SUAVE).pack(pady=(6, 0))
 
     def _montar_outras_opcoes(self):
@@ -488,7 +528,17 @@ class App(ctk.CTk):
         if caminho:
             self.planilha = os.path.normpath(caminho)
             self.passo_planilha.mostrar(self.planilha)
+            if self.pasta_automatica:
+                self.pasta = pasta_da_planilha(self.planilha)
+                self.passo_pasta.mostrar(self.pasta)
             self._salvar()
+
+    def _mudou_automatica(self):
+        self.pasta_automatica = bool(self.chk_auto.get())
+        if self.pasta_automatica and self.planilha:
+            self.pasta = pasta_da_planilha(self.planilha)
+            self.passo_pasta.mostrar(self.pasta)
+        self._salvar()
 
     def _escolher_pasta(self):
         caminho = filedialog.askdirectory(title="Pasta onde as notas serão salvas",
@@ -496,6 +546,8 @@ class App(ctk.CTk):
         if caminho:
             self.pasta = os.path.normpath(caminho)
             self.passo_pasta.mostrar(self.pasta)
+            self.pasta_automatica = False             # escolheu à mão: a pasta fica fixa
+            self.chk_auto.deselect()
             self._salvar()
 
     def _abrir_configuracoes(self):
@@ -505,7 +557,8 @@ class App(ctk.CTk):
             self._salvar()
 
     def _salvar(self):
-        salvar_config({"planilha": self.planilha, "pasta": self.pasta, "url_nix": self.url_portal})
+        salvar_config({"planilha": self.planilha, "pasta": self.pasta, "url_nix": self.url_portal,
+                       "pasta_automatica": self.pasta_automatica})
 
     def _abrir_pasta(self):
         if self.pasta and os.path.isdir(self.pasta):
@@ -529,6 +582,9 @@ class App(ctk.CTk):
         nucleo.URL_NIX = self.url_portal
 
     def _validar(self, funcao):
+        if self.pasta_automatica and self.planilha:
+            self.pasta = pasta_da_planilha(self.planilha)
+            self.passo_pasta.mostrar(self.pasta)
         if funcao is not nucleo.fluxo_nix and not os.path.isfile(self.planilha):
             DialogoAviso(self, "Falta a planilha", "Primeiro escolha a planilha do mês (passo 1).")
             return False
@@ -597,6 +653,7 @@ class App(ctk.CTk):
             b.configure(state=estado)
         self.passo_planilha.travar(travar)
         self.passo_pasta.travar(travar)
+        self.chk_auto.configure(state="disabled" if travar else "normal")
         if travar:
             self.btn_principal.configure(text="Trabalhando...", fg_color=AZUL_DESATIVADO)
         else:
@@ -781,6 +838,13 @@ class App(ctk.CTk):
                 elif "[FALHOU]" in linha:
                     c["erro"] += 1
                     c["portal"] -= 1
+            elif self.etapa_atual == "cv04n":
+                if "→ ✔" in linha:                  # saiu pela CV04N: deixa de ser erro
+                    c["ok"] += 1
+                    if c["erro"] > 0:
+                        c["erro"] -= 1
+                    elif c["portal"] > 0:
+                        c["portal"] -= 1
             m = RE_PENDENTES_PORTAL.search(linha)
             if m:
                 c["portal"] = int(m[1])
